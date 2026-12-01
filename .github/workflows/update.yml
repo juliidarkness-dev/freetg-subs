@@ -1,48 +1,48 @@
 name: Update Subscriptions
 
 on:
-schedule:
-- cron: "0 * * * *"
-workflow_dispatch:
+  schedule:
+    - cron: "0 * * * *"
+  workflow_dispatch:
 
 permissions:
-contents: write
+  contents: write
 
 concurrency:
-group: update-subscriptions
-cancel-in-progress: true
+  group: update-subscriptions
+  cancel-in-progress: true
 
 jobs:
-build:
-runs-on: ubuntu-latest
-steps:
-- name: Checkout repository
-uses: actions/checkout@v4
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-  - name: Set up Python
-    uses: actions/setup-python@v5
-    with:
-      python-version: "3.12"
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
-  - name: Install Xray-core
-    run: |
-      curl -sL https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip -o xray.zip
-      sudo unzip -q -o xray.zip xray -d /usr/local/bin/
-      sudo chmod +x /usr/local/bin/xray
-      rm -f xray.zip
-      xray version
+      - name: Install Xray-core
+        run: |
+          curl -sL https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip -o xray.zip
+          sudo unzip -q -o xray.zip xray -d /usr/local/bin/
+          sudo chmod +x /usr/local/bin/xray
+          rm -f xray.zip
+          xray version
 
-  - name: Run parser
-    run: python3 parser.py
+      - name: Run parser
+        run: python3 parser.py
 
-  - name: Commit and push updated subs
-    run: |
-      git config user.name "github-actions[bot]"
-      git config user.email "github-actions[bot]@users.noreply.github.com"
-      git add subs/
-      if ! git diff --cached --quiet; then
-        git commit -m "chore: hourly update subs"
-        git push
-      else
-        echo "Изменений в подписках нет."
-      fi
+      - name: Commit and push updated subs
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add subs/
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: hourly update subs"
+            git push
+          else
+            echo "Изменений в подписках нет."
+          fi
