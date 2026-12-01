@@ -304,6 +304,3 @@ async def main():
 
     print(f"Готово! Всего: {len(all_links)} | [WL]: {len(wl_links)} | [BL]: {len(bl_links)}")
 
-
-if __name__ == "__main__":
-    asyncio.run(main())
