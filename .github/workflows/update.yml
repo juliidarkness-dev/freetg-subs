@@ -1,38 +1,40 @@
 name: Update Subscriptions
 
 on:
-  schedule:
-    # Запуск каждые 3 часа по UTC
-    - cron: "0 */3 * * *"
-  # Кнопка для ручного запуска во вкладке Actions
-  workflow_dispatch:
+schedule:
+- cron: "0 * * * *"
+workflow_dispatch:
 
 permissions:
-  contents: write
+contents: write
+
+concurrency:
+group: update-subscriptions
+cancel-in-progress: true
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+build:
+runs-on: ubuntu-latest
+steps:
+- name: Checkout repository
+uses: actions/checkout@v4
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+  - name: Set up Python
+    uses: actions/setup-python@v5
+    with:
+      python-version: "3.12"
 
-      - name: Run parser
-        run: python3 parser.py
+  - name: Run parser
+    run: python3 parser.py
 
-      - name: Commit and push updated subs
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add subs/
-          if ! git diff --cached --quiet; then
-            git commit -m "chore: update subs"
-            git push
-          else
-            echo "Изменений в подписках нет."
-          fi
+  - name: Commit and push updated subs
+    run: |
+      git config user.name "github-actions[bot]"
+      git config user.email "github-actions[bot]@users.noreply.github.com"
+      git add subs/
+      if ! git diff --cached --quiet; then
+        git commit -m "chore: hourly update subs"
+        git push
+      else
+        echo "Изменений в подписках нет."
+      fi
