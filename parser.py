@@ -9,6 +9,10 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
+# Не удалять [WL]-серверы, если TCP-проверка с US IP (GitHub Actions) не прошла,
+# т.к. российские релеи часто блокируют доступ с зарубежных дата-центров (Azure/AWS).
+KEEP_UNREACHABLE_WL = True
+
 SOURCES = [
     "https://raw.githubusercontent.com/andrewvpnfree/dsnowa/refs/heads/main/extracted_keys.txt",
     "https://bobrrvpn.neocities.org/whitelist.txt",
@@ -37,6 +41,10 @@ RU_SNI_MARKERS = (
 )
 
 SUPPORTED_SCHEMES = ("vless://", "vmess://", "trojan://", "ss://", "hysteria2://", "hy2://", "tuic://")
+LINK_REGEX = re.compile(
+    r"(?:vless|vmess|trojan|ss|hysteria2|hy2|tuic)://[^\s<>\"']+",
+    re.IGNORECASE,
+)
 GEO_CACHE = {}
 
 UNVERIFIED_SSL = ssl.create_default_context()
@@ -80,6 +88,16 @@ def fetch_url(url: str) -> str:
     return ""
 
 
+def extract_links(text: str) -> list[str]:
+    """Извлекает все прокси-ссылки из текста, даже если вокруг них есть мусор или префиксы."""
+    links = []
+    for match in LINK_REGEX.findall(text):
+        # Приводим схему к нижнему регистру (например, VLESS:// -> vless://)
+        scheme, rest = match.split("://", 1)
+        links.append(f"{scheme.lower()}://{rest.strip()}")
+    return links
+
+
 def extract_meta(link: str):
     """Извлекает параметры узла, включая legacy Shadowsocks и UDP-протоколы."""
     link = link.strip()
@@ -88,7 +106,7 @@ def extract_meta(link: str):
 
     try:
         if link.startswith("vmess://"):
-            b64_part = link[8:].split("#")[0].strip()
+            b64_part = link[8:].split("#", 1)[0].strip()
             data = json.loads(decode_b64_safe(b64_part))
             host = str(data.get("add", "")).strip()
             port = int(data.get("port", 0))
@@ -103,19 +121,36 @@ def extract_meta(link: str):
             dedup_key = f"vmess:{host}:{port}:{uid}:{sni}:{path}"
             return host, port, sni, remark, dedup_key, data, security, False
 
+        # Отдельный разбор ss://, чтобы слэши '/' внутри Base64 не ломали urlsplit
+        if link.startswith("ss://"):
+            body_and_frag = link[5:].split("#", 1)
+            body = body_and_frag[0].split("?", 1)[0].strip()
+            remark = urllib.parse.unquote(body_and_frag[1]) if len(body_and_frag) > 1 else ""
+            if "@" in body:
+                userinfo, hostport = body.rsplit("@", 1)
+            else:
+                decoded_body = decode_b64_safe(body)
+                if "@" not in decoded_body:
+                    return None
+                userinfo, hostport = decoded_body.rsplit("@", 1)
+
+            if hostport.startswith("["):
+                host, port_str = hostport[1:].split("]:", 1)
+            elif ":" in hostport:
+                host, port_str = hostport.rsplit(":", 1)
+            else:
+                return None
+
+            port = int(port_str.split("/", 1)[0])
+            if not host or port <= 0 or port > 65535:
+                return None
+            dedup_key = f"ss:{host}:{port}:{userinfo}"
+            return host, port, "", remark, dedup_key, None, "none", False
+
         parsed = urllib.parse.urlsplit(link)
         remark = urllib.parse.unquote(parsed.fragment or "")
         netloc = parsed.netloc
         is_udp = parsed.scheme in ("hysteria2", "hy2", "tuic")
-
-        # Поддержка legacy-формата Shadowsocks: ss://BASE64(method:pass@host:port)#remark
-        if parsed.scheme == "ss" and "@" not in netloc:
-            try:
-                decoded_netloc = decode_b64_safe(netloc)
-                if "@" in decoded_netloc:
-                    netloc = decoded_netloc
-            except Exception:
-                return None
 
         if "@" in netloc:
             userinfo, hostport = netloc.rsplit("@", 1)
@@ -256,15 +291,9 @@ def rebuild_link(link: str, new_remark: str, vmess_data: dict | None) -> str:
         encoded = base64.b64encode(json.dumps(vmess_data, ensure_ascii=False).encode("utf-8")).decode("utf-8")
         return f"vmess://{encoded}"
 
-    parsed = urllib.parse.urlsplit(link)
+    base = link.split("#", 1)[0]
     encoded_remark = urllib.parse.quote(new_remark, safe="")
-    return urllib.parse.urlunsplit((
-        parsed.scheme,
-        parsed.netloc,
-        parsed.path,
-        parsed.query,
-        encoded_remark
-    ))
+    return f"{base}#{encoded_remark}"
 
 
 async def main():
@@ -272,15 +301,17 @@ async def main():
     raw_items = []
     for url in SOURCES:
         content = fetch_url(url)
-        lines = [line.strip() for line in content.splitlines() if line.strip()]
-        print(f" -> {url}: получено строк {len(lines)}")
-        for line in lines:
+        links = extract_links(content)
+        print(f" -> {url}: найдено ссылок {len(links)}")
+        for line in links:
             raw_items.append((url, line))
 
     unique_nodes = {}
+    skipped_invalid = 0
     for src_url, line in raw_items:
         meta = extract_meta(line)
         if not meta:
+            skipped_invalid += 1
             continue
         host, port, sni, remark, dedup_key, vmess_data, security, is_udp = meta
         wl = is_whitelist(src_url, sni, remark)
@@ -301,7 +332,7 @@ async def main():
             unique_nodes[dedup_key]["wl"] = True
 
     nodes = list(unique_nodes.values())
-    print(f"Валидных уникальных конфигов: {len(nodes)}")
+    print(f"Валидных уникальных конфигов: {len(nodes)} (отброшено невалидных: {skipped_invalid})")
 
     sem = asyncio.Semaphore(100)
 
@@ -319,9 +350,20 @@ async def main():
             return node
 
     checked = await asyncio.gather(*(probe(n) for n in nodes))
-    alive = [n for n in checked if n["ping"] is not None]
-    alive.sort(key=lambda x: (x["udp"], x["ping"]))
-    print(f"Прошли проверку: {len(alive)}")
+
+    alive = []
+    wl_kept_without_tcp = 0
+    for n in checked:
+        if n["ping"] is not None:
+            alive.append(n)
+        elif KEEP_UNREACHABLE_WL and n["wl"]:
+            # Сохраняем [WL]-сервер, даже если он закрыт для US IP GitHub Actions
+            n["ping"] = -1
+            wl_kept_without_tcp += 1
+            alive.append(n)
+
+    alive.sort(key=lambda x: (x["ping"] == -1, x["udp"], x["ping"]))
+    print(f"Итого отобрано: {len(alive)} (из них [WL] без TCP с US IP: {wl_kept_without_tcp})")
 
     unique_hosts = list({n["host"] for n in alive})
     with ThreadPoolExecutor(max_workers=10) as pool:
@@ -333,7 +375,12 @@ async def main():
         cc, flag = get_geo(n["host"])
         tag = "[WL]" if n["wl"] else "[BL]"
         proto = n["link"].split("://")[0].upper()
-        ping_label = "UDP" if n["udp"] else f"{n['ping']}ms"
+        if n["udp"]:
+            ping_label = "UDP"
+        elif n["ping"] == -1:
+            ping_label = "RU/WL"
+        else:
+            ping_label = f"{n['ping']}ms"
         new_name = f"{flag} {cc} | Free_TG {tag} | {proto} ({ping_label})"
         final_link = rebuild_link(n["link"], new_name, n["vmess"])
 
