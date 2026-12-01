@@ -1,17 +1,20 @@
-# ... existing code ...
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+... existing code ...
 
-      - name: Install Xray-core
-        run: |
-          curl -sL https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip -o xray.zip
-          sudo unzip -q -o xray.zip xray -d /usr/local/bin/
-          sudo chmod +x /usr/local/bin/xray
-          rm -f xray.zip
-          xray version
+  - name: Set up Python
+    uses: actions/setup-python@v5
+    with:
+      python-version: "3.12"
 
-      - name: Run parser
-        run: python3 parser.py
-# ... existing code ...
+  - name: Install Xray-core
+    run: |
+      curl -sL https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip -o xray.zip
+      sudo unzip -q -o xray.zip xray -d /usr/local/bin/
+      sudo chmod +x /usr/local/bin/xray
+      rm -f xray.zip
+      xray version
+
+  - name: Run parser
+    run: python3 parser.py
+
+
+... existing code ...
