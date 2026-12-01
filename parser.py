@@ -53,28 +53,35 @@ def decode_b64_safe(text: str) -> str:
 
 
 def fetch_url(url: str) -> str:
-    req = urllib.request.Request(
-        url,
-        headers={"User-Agent": "v2rayNG/1.8.5"}
+    """Загружает подписку с запасным User-Agent на случай блокировки."""
+    user_agents = (
+        "v2rayNG/1.8.5",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
     )
-    try:
-        with urllib.request.urlopen(req, timeout=15, context=UNVERIFIED_SSL) as resp:
-            raw = resp.read().decode("utf-8", errors="ignore").strip()
-            if any(scheme in raw for scheme in SUPPORTED_SCHEMES):
+    for ua in user_agents:
+        req = urllib.request.Request(url, headers={"User-Agent": ua, "Accept": "*/*"})
+        try:
+            with urllib.request.urlopen(req, timeout=20, context=UNVERIFIED_SSL) as resp:
+                raw = resp.read().decode("utf-8", errors="ignore").strip()
+                if not raw:
+                    continue
+                if any(scheme in raw for scheme in SUPPORTED_SCHEMES):
+                    return raw
+                try:
+                    decoded = decode_b64_safe(raw)
+                    if any(scheme in decoded for scheme in SUPPORTED_SCHEMES):
+                        return decoded
+                except Exception:
+                    pass
                 return raw
-            try:
-                decoded = decode_b64_safe(raw)
-                if any(scheme in decoded for scheme in SUPPORTED_SCHEMES):
-                    return decoded
-            except Exception:
-                pass
-            return raw
-    except Exception as e:
-        print(f"[ERR] {url}: {e}")
-        return ""
+        except Exception as e:
+            print(f"[WARN] {url} (UA: {ua[:15]}): {e}")
+    print(f"[ERR] Не удалось загрузить {url}")
+    return ""
 
 
 def extract_meta(link: str):
+    """Извлекает параметры узла, включая legacy Shadowsocks и UDP-протоколы."""
     link = link.strip()
     if not link.startswith(SUPPORTED_SCHEMES):
         return None
@@ -86,22 +93,36 @@ def extract_meta(link: str):
             host = str(data.get("add", "")).strip()
             port = int(data.get("port", 0))
             sni = str(data.get("sni") or data.get("host") or "").strip().lower()
+            path = str(data.get("path", "")).strip()
             remark = str(data.get("ps", ""))
             uid = str(data.get("id", "")).strip()
-            tls_enabled = str(data.get("tls", "")).lower() in ("tls", "reality", "1", "true")
+            tls_val = str(data.get("tls", "")).lower()
+            security = "tls" if tls_val in ("tls", "1", "true") else ("reality" if tls_val == "reality" else "none")
             if not host or not port or not uid:
                 return None
-            return host, port, sni, remark, f"vmess:{host}:{port}:{uid}", data, tls_enabled
+            dedup_key = f"vmess:{host}:{port}:{uid}:{sni}:{path}"
+            return host, port, sni, remark, dedup_key, data, security, False
 
         parsed = urllib.parse.urlsplit(link)
         remark = urllib.parse.unquote(parsed.fragment or "")
         netloc = parsed.netloc
+        is_udp = parsed.scheme in ("hysteria2", "hy2", "tuic")
+
+        # Поддержка legacy-формата Shadowsocks: ss://BASE64(method:pass@host:port)#remark
+        if parsed.scheme == "ss" and "@" not in netloc:
+            try:
+                decoded_netloc = decode_b64_safe(netloc)
+                if "@" in decoded_netloc:
+                    netloc = decoded_netloc
+            except Exception:
+                return None
+
         if "@" in netloc:
             userinfo, hostport = netloc.rsplit("@", 1)
         else:
             userinfo, hostport = "", netloc
 
-        if parsed.scheme == "vless" and len(userinfo) < 10:
+        if parsed.scheme == "vless" and not userinfo:
             return None
 
         if hostport.startswith("["):
@@ -121,6 +142,9 @@ def extract_meta(link: str):
         if security == "reality" and not qs.get("pbk", [""])[0].strip():
             return None
 
+        if not security and parsed.scheme == "trojan":
+            security = "tls"
+
         sni = (
             qs.get("sni", [""])[0]
             or qs.get("peer", [""])[0]
@@ -128,9 +152,10 @@ def extract_meta(link: str):
             or ""
         ).strip().lower()
 
-        tls_enabled = security in ("tls", "reality") or parsed.scheme in ("trojan",)
-        dedup_key = f"{parsed.scheme}:{host}:{port}:{userinfo}:{sni}"
-        return host, port, sni, remark, dedup_key, None, tls_enabled
+        path = qs.get("path", [""])[0].strip()
+        pbk = qs.get("pbk", [""])[0].strip()
+        dedup_key = f"{parsed.scheme}:{host}:{port}:{userinfo}:{sni}:{path}:{pbk}"
+        return host, port, sni, remark, dedup_key, None, security, is_udp
     except Exception:
         return None
 
@@ -179,18 +204,39 @@ def get_geo(host: str) -> tuple[str, str]:
     return "UN", "🌐"
 
 
-async def check_node(host: str, port: int, sni: str, tls_enabled: bool, timeout: float = 3.0) -> int | None:
+async def check_node(
+    host: str,
+    port: int,
+    sni: str,
+    security: str,
+    is_udp: bool,
+    is_wl: bool,
+    timeout: float = 4.0,
+) -> int | None:
+    """Проверяет доступность узла: DNS для UDP, TCP для Reality/WL, TLS для обычного TLS."""
     loop = asyncio.get_running_loop()
     start = loop.time()
-    ssl_ctx = UNVERIFIED_SSL if tls_enabled else None
+
+    # Hysteria2 / TUIC работают по UDP (QUIC) — TCP-проверка для них всегда падает
+    if is_udp:
+        try:
+            await asyncio.wait_for(loop.getaddrinfo(host, port), timeout=timeout)
+            return 0
+        except Exception:
+            return None
+
+    # Для Reality и WL-серверов проверяем TCP без TLS-рукопожатия,
+    # т.к. маскировочные российские SNI часто сбрасывают запросы с US IP GitHub Actions
+    use_ssl = (security == "tls") and not is_wl
+    ssl_ctx = UNVERIFIED_SSL if use_ssl else None
+    server_hostname = (sni or host) if use_ssl else None
 
     try:
-        server_hostname = (sni or host) if tls_enabled else None
         conn = asyncio.open_connection(
             host,
             port,
             ssl=ssl_ctx,
-            server_hostname=server_hostname
+            server_hostname=server_hostname,
         )
         reader, writer = await asyncio.wait_for(conn, timeout=timeout)
         latency = int((loop.time() - start) * 1000)
@@ -236,7 +282,7 @@ async def main():
         meta = extract_meta(line)
         if not meta:
             continue
-        host, port, sni, remark, dedup_key, vmess_data, tls_enabled = meta
+        host, port, sni, remark, dedup_key, vmess_data, security, is_udp = meta
         wl = is_whitelist(src_url, sni, remark)
 
         if dedup_key not in unique_nodes:
@@ -248,7 +294,8 @@ async def main():
                 "remark": remark,
                 "wl": wl,
                 "vmess": vmess_data,
-                "tls": tls_enabled,
+                "security": security,
+                "udp": is_udp,
             }
         elif wl:
             unique_nodes[dedup_key]["wl"] = True
@@ -256,18 +303,25 @@ async def main():
     nodes = list(unique_nodes.values())
     print(f"Валидных уникальных конфигов: {len(nodes)}")
 
-    sem = asyncio.Semaphore(60)
+    sem = asyncio.Semaphore(100)
 
     async def probe(node):
         async with sem:
-            ping = await check_node(node["host"], node["port"], node["sni"], node["tls"])
+            ping = await check_node(
+                node["host"],
+                node["port"],
+                node["sni"],
+                node["security"],
+                node["udp"],
+                node["wl"],
+            )
             node["ping"] = ping
             return node
 
     checked = await asyncio.gather(*(probe(n) for n in nodes))
     alive = [n for n in checked if n["ping"] is not None]
-    alive.sort(key=lambda x: x["ping"])
-    print(f"Прошли проверку (TCP + TLS Handshake): {len(alive)}")
+    alive.sort(key=lambda x: (x["udp"], x["ping"]))
+    print(f"Прошли проверку: {len(alive)}")
 
     unique_hosts = list({n["host"] for n in alive})
     with ThreadPoolExecutor(max_workers=10) as pool:
@@ -279,7 +333,8 @@ async def main():
         cc, flag = get_geo(n["host"])
         tag = "[WL]" if n["wl"] else "[BL]"
         proto = n["link"].split("://")[0].upper()
-        new_name = f"{flag} {cc} | Free_TG {tag} | {proto} ({n['ping']}ms)"
+        ping_label = "UDP" if n["udp"] else f"{n['ping']}ms"
+        new_name = f"{flag} {cc} | Free_TG {tag} | {proto} ({ping_label})"
         final_link = rebuild_link(n["link"], new_name, n["vmess"])
 
         all_links.append(final_link)
@@ -304,3 +359,6 @@ async def main():
 
     print(f"Готово! Всего: {len(all_links)} | [WL]: {len(wl_links)} | [BL]: {len(bl_links)}")
 
+
+if __name__ == "__main__":
+    asyncio.run(main())
