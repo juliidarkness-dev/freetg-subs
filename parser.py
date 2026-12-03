@@ -27,6 +27,8 @@ SOURCES = [
     "https://hub.mos.ru/akelladejavu/bunker/-/raw/main/BLWL_MIX.txt",
     "https://whitelist-free-zloy201107.apruxdomain.online/CHS.txt",
     "https://whitelist-free-zloy201107.apruxdomain.online/BS.txt",
+    "https://app.veda.beer/prairieuhnt",
+    "https://tunpass.online/sub/internet",
 ]
 
 WL_KEYWORDS = [
