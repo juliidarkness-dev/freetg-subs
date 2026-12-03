@@ -11,11 +11,14 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-# Тестовый URL для реальной HTTP HEAD проверки через sing-box
-TEST_HOST = "www.gstatic.com"
-TEST_URL = "http://www.gstatic.com/generate_204"
-SINGBOX_BATCH_SIZE = 40
-SINGBOX_TEST_TIMEOUT = 5.0
+# Тестовые URL для реальной HTTP HEAD проверки через sing-box (основной + резервный)
+TEST_TARGETS = (
+    ("cp.cloudflare.com", "http://cp.cloudflare.com/generate_204"),
+    ("www.gstatic.com", "http://www.gstatic.com/generate_204"),
+)
+SINGBOX_BATCH_SIZE = 25
+SINGBOX_TEST_TIMEOUT = 7.5
+PRECHECK_TIMEOUT = 4.0
 
 SOURCES = [
     "https://raw.githubusercontent.com/andrewvpnfree/dsnowa/refs/heads/main/extracted_keys.txt",
@@ -46,19 +49,14 @@ RU_SNI_MARKERS = (
     "mts.ru", "megafon.ru", "beeline.ru",
 )
 
-SUPPORTED_SCHEMES = ("vless://", "vmess://", "trojan://", "ss://", "hysteria2://", "hy2://", "tuic://")
-UDP_SCHEMES = ("hysteria2://", "hy2://", "tuic://")
+SUPPORTED_SCHEMES = ("vless://", "vmess://", "trojan://", "hysteria2://", "hy2://", "tuic://")
 LINK_REGEX = re.compile(
-    r"(?:vless|vmess|trojan|ss|hysteria2|hy2|tuic)://[^\s<>\"']+",
+    r"(?:vless|vmess|trojan|hysteria2|hy2|tuic)://[^\s<>\"']+",
     re.IGNORECASE,
 )
 
-VALID_SS_METHODS = {
-    "aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305",
-    "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305",
-    "none",
-}
 VALID_VMESS_SCY = {"auto", "none", "zero", "aes-128-gcm", "chacha20-poly1305"}
+VALID_UTLS_FP = {"chrome", "firefox", "edge", "safari", "360", "qq", "ios", "android", "random", "randomized"}
 GEO_CACHE = {}
 
 UNVERIFIED_SSL = ssl.create_default_context()
@@ -105,12 +103,26 @@ def fetch_url(url: str) -> str:
 
 
 def extract_links(text: str) -> list[str]:
-    """Извлекает все поддерживаемые прокси-ссылки из текста."""
+    """Извлекает все поддерживаемые прокси-ссылки из текста (без Shadowsocks)."""
     links = []
     for match in LINK_REGEX.findall(text):
         scheme, rest = match.split("://", 1)
         links.append(f"{scheme.lower()}://{rest.strip()}")
     return links
+
+
+def sanitize_fp(fp: str) -> str:
+    """Возвращает валидный для sing-box uTLS fingerprint."""
+    fp_low = (fp or "").strip().lower()
+    return fp_low if fp_low in VALID_UTLS_FP else "chrome"
+
+
+def sanitize_sid(sid: str) -> str:
+    """Оставляет только валидный hex short_id для Reality."""
+    sid_clean = (sid or "").strip()
+    if sid_clean and len(sid_clean) <= 16 and re.fullmatch(r"[0-9a-fA-F]+", sid_clean):
+        return sid_clean
+    return ""
 
 
 def build_sb_tls(
@@ -135,12 +147,12 @@ def build_sb_tls(
             "server_name": sni or host,
             "utls": {
                 "enabled": True,
-                "fingerprint": fp or "chrome",
+                "fingerprint": sanitize_fp(fp),
             },
             "reality": {
                 "enabled": True,
                 "public_key": pbk,
-                "short_id": sid or "",
+                "short_id": sanitize_sid(sid),
             },
         }
         return True, tls_cfg
@@ -152,7 +164,7 @@ def build_sb_tls(
             "insecure": True,
         }
         if fp:
-            tls_cfg["utls"] = {"enabled": True, "fingerprint": fp}
+            tls_cfg["utls"] = {"enabled": True, "fingerprint": sanitize_fp(fp)}
         if alpn:
             alpn_list = [a.strip() for a in alpn.split(",") if a.strip()]
             if alpn_list:
@@ -275,55 +287,7 @@ def parse_node(link: str) -> dict | None:
                 "outbound": outbound,
             }
 
-        # 2. Shadowsocks
-        if link.startswith("ss://"):
-            body_and_frag = link[5:].split("#", 1)
-            body = body_and_frag[0].split("?", 1)[0].strip()
-            remark = urllib.parse.unquote(body_and_frag[1]) if len(body_and_frag) > 1 else ""
-
-            if "@" in body:
-                userinfo_raw, hostport = body.rsplit("@", 1)
-                userinfo = urllib.parse.unquote(userinfo_raw)
-                if ":" not in userinfo:
-                    userinfo = decode_b64_safe(userinfo)
-            else:
-                decoded_body = decode_b64_safe(body)
-                if "@" not in decoded_body:
-                    return None
-                userinfo, hostport = decoded_body.rsplit("@", 1)
-
-            if ":" not in userinfo:
-                return None
-            method, password = userinfo.split(":", 1)
-            method = method.strip().lower()
-            if method not in VALID_SS_METHODS:
-                return None
-
-            hp = parse_host_port(hostport)
-            if not hp:
-                return None
-            host, port = hp
-
-            outbound = {
-                "type": "shadowsocks",
-                "server": host,
-                "server_port": port,
-                "method": method,
-                "password": password,
-            }
-            return {
-                "link": link,
-                "host": host,
-                "port": port,
-                "sni": "",
-                "remark": remark,
-                "is_udp": False,
-                "dedup_key": f"ss:{host}:{port}:{method}:{password}",
-                "vmess": None,
-                "outbound": outbound,
-            }
-
-        # 3. Hysteria2 (UDP)
+        # 2. Hysteria2 (UDP)
         if link.startswith(("hysteria2://", "hy2://")):
             parsed = urllib.parse.urlsplit(link)
             remark = urllib.parse.unquote(parsed.fragment or "")
@@ -367,7 +331,7 @@ def parse_node(link: str) -> dict | None:
                 "outbound": outbound,
             }
 
-        # 4. TUIC (UDP)
+        # 3. TUIC (UDP)
         if link.startswith("tuic://"):
             parsed = urllib.parse.urlsplit(link)
             remark = urllib.parse.unquote(parsed.fragment or "")
@@ -417,7 +381,7 @@ def parse_node(link: str) -> dict | None:
                 "outbound": outbound,
             }
 
-        # 5. VLESS и Trojan
+        # 4. VLESS и Trojan
         parsed = urllib.parse.urlsplit(link)
         remark = urllib.parse.unquote(parsed.fragment or "")
         if "@" not in parsed.netloc:
@@ -445,8 +409,8 @@ def parse_node(link: str) -> dict | None:
         path = urllib.parse.unquote(qs.get("path", [""])[0]).strip()
         service_name = urllib.parse.unquote(qs.get("serviceName", [""])[0]).strip()
         fp = qs.get("fp", ["chrome"])[0].strip()
-        pbk = qs.get("pbk", [""])[0].strip()
-        sid = qs.get("sid", [""])[0].strip()
+        pbk = urllib.parse.unquote(qs.get("pbk", [""])[0]).strip()
+        sid = urllib.parse.unquote(qs.get("sid", [""])[0]).strip()
         alpn = urllib.parse.unquote(qs.get("alpn", [""])[0]).strip()
 
         ok_tls, tls_cfg = build_sb_tls(security, host, sni, fp, pbk, sid, alpn)
@@ -537,7 +501,7 @@ def get_geo(host: str) -> tuple[str, str]:
     return "UN", "🌐"
 
 
-async def precheck_node(node: dict, timeout: float = 2.5) -> bool:
+async def precheck_node(node: dict, timeout: float = PRECHECK_TIMEOUT) -> bool:
     """Быстрая предварительная проверка: TCP для обычных и DNS для UDP-протоколов."""
     loop = asyncio.get_running_loop()
     if node["is_udp"]:
@@ -559,39 +523,63 @@ async def precheck_node(node: dict, timeout: float = 2.5) -> bool:
         return False
 
 
-async def test_via_http_head(local_port: int, timeout: float = SINGBOX_TEST_TIMEOUT) -> int | None:
-    """Отправляет реальный HTTP HEAD запрос через локальный порт sing-box и замеряет пинг."""
+async def wait_port_ready(proc, port: int, max_wait: float = 3.0) -> bool:
+    """Ждёт, пока sing-box откроет локальный порт (или упадёт с ошибкой)."""
     loop = asyncio.get_running_loop()
-    start = loop.time()
-    writer = None
-    try:
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_connection("127.0.0.1", local_port),
-            timeout=timeout,
-        )
-        request_bytes = (
-            f"HEAD {TEST_URL} HTTP/1.1\r\n"
-            f"Host: {TEST_HOST}\r\n"
-            "User-Agent: Mozilla/5.0\r\n"
-            "Connection: close\r\n\r\n"
-        ).encode("ascii")
-        writer.write(request_bytes)
-        await writer.drain()
-
-        status_line = await asyncio.wait_for(reader.readline(), timeout=timeout)
-        latency = int((loop.time() - start) * 1000)
-        if b"204" in status_line or b"200" in status_line:
-            return latency
-        return None
-    except Exception:
-        return None
-    finally:
-        if writer is not None:
+    deadline = loop.time() + max_wait
+    while loop.time() < deadline:
+        if proc.returncode is not None:
+            return False
+        try:
+            _, writer = await asyncio.wait_for(
+                asyncio.open_connection("127.0.0.1", port),
+                timeout=0.25,
+            )
             writer.close()
             try:
                 await writer.wait_closed()
             except Exception:
                 pass
+            return True
+        except Exception:
+            await asyncio.sleep(0.1)
+    return proc.returncode is None
+
+
+async def test_via_http_head(local_port: int, timeout: float = SINGBOX_TEST_TIMEOUT) -> int | None:
+    """Отправляет HTTP HEAD через локальный порт sing-box с резервным URL."""
+    loop = asyncio.get_running_loop()
+    for target_host, target_url in TEST_TARGETS:
+        start = loop.time()
+        writer = None
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection("127.0.0.1", local_port),
+                timeout=timeout,
+            )
+            request_bytes = (
+                f"HEAD {target_url} HTTP/1.1\r\n"
+                f"Host: {target_host}\r\n"
+                "User-Agent: Mozilla/5.0\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode("ascii")
+            writer.write(request_bytes)
+            await writer.drain()
+
+            status_line = await asyncio.wait_for(reader.readline(), timeout=timeout)
+            latency = int((loop.time() - start) * 1000)
+            if b"204" in status_line or b"200" in status_line:
+                return latency
+        except Exception:
+            pass
+        finally:
+            if writer is not None:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:
+                    pass
+    return None
 
 
 async def test_singbox_batch(sb_bin: str, batch: list[dict], base_port: int = 22000) -> list[dict]:
@@ -643,10 +631,10 @@ async def test_singbox_batch(sb_bin: str, batch: list[dict], base_port: int = 22
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
-        await asyncio.sleep(0.6)
+        ready = await wait_port_ready(proc, base_port)
 
         # Если один битый конфиг уронил запуск пачки — делим пополам и проверяем рекурсивно
-        if proc.returncode is not None:
+        if not ready or proc.returncode is not None:
             if len(batch) == 1:
                 return []
             mid = len(batch) // 2
@@ -711,10 +699,10 @@ async def main():
             unique_nodes[key]["wl"] = True
 
     nodes = list(unique_nodes.values())
-    print(f"Валидных уникальных конфигов: {len(nodes)} (отброшено невалидных: {skipped_invalid})")
+    print(f"Валидных уникальных конфигов: {len(nodes)} (отброшено невалидных/неподдерживаемых: {skipped_invalid})")
 
     # Этап 1: быстрый отсев мёртвых IP/портов (TCP для обычных, DNS для UDP)
-    sem = asyncio.Semaphore(120)
+    sem = asyncio.Semaphore(100)
 
     async def probe(node):
         async with sem:
@@ -740,6 +728,7 @@ async def main():
             n["ping"] = 0
         alive = pre_alive
 
+    # Сортируем по скорости ответа, но сам пинг в названии не показываем
     alive.sort(key=lambda x: x["ping"])
     print(f"Итого реально рабочих серверов: {len(alive)}")
 
@@ -754,7 +743,7 @@ async def main():
         proto = n["link"].split("://")[0].upper()
         if proto == "HYSTERIA2":
             proto = "HY2"
-        new_name = f"{flag} {cc} | Free_TG {tag} | {proto} ({n['ping']}ms)"
+        new_name = f"{flag} {cc} | Free_TG {tag} | {proto}"
         final_link = rebuild_link(n["link"], new_name, n["vmess"])
 
         all_links.append(final_link)
