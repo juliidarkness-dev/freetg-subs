@@ -24,13 +24,15 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install Xray-core
+      - name: Install sing-box
         run: |
-          curl -sL https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip -o xray.zip
-          sudo unzip -q -o xray.zip xray -d /usr/local/bin/
-          sudo chmod +x /usr/local/bin/xray
-          rm -f xray.zip
-          xray version
+          SB_URL=$(curl -s https://api.github.com/repos/SagerNet/sing-box/releases/latest | grep -oE 'https://[^"]+linux-amd64\.tar\.gz' | head -n 1)
+          curl -sL "$SB_URL" -o sing-box.tar.gz
+          tar -xzf sing-box.tar.gz
+          sudo mv sing-box-*/sing-box /usr/local/bin/sing-box
+          sudo chmod +x /usr/local/bin/sing-box
+          rm -rf sing-box.tar.gz sing-box-*
+          sing-box version
 
       - name: Run parser
         run: python3 parser.py
