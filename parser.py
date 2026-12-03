@@ -11,11 +11,11 @@ import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-# Тестовый URL для реальной проверки прохождения трафика через Xray
+# Тестовый URL для реальной HTTP HEAD проверки через sing-box
 TEST_HOST = "www.gstatic.com"
 TEST_URL = "http://www.gstatic.com/generate_204"
-XRAY_BATCH_SIZE = 40
-XRAY_TEST_TIMEOUT = 5.0
+SINGBOX_BATCH_SIZE = 40
+SINGBOX_TEST_TIMEOUT = 5.0
 
 SOURCES = [
     "https://raw.githubusercontent.com/andrewvpnfree/dsnowa/refs/heads/main/extracted_keys.txt",
@@ -36,26 +36,29 @@ WL_KEYWORDS = [
     "мтс", "mts", "билайн", "beeline", "мегафон", "megafon", "теле2", "tele2", "t2",
     "йота", "yota", "ростелеком", "rostelecom", "сбер", "sber", "vk", "вк",
     "yandex", "яндекс", "mail.ru", "ozon", "wildberries", "gosuslugi", "госуслуги",
-    "tinkoff", "т-банк"
+    "tinkoff", "т-банк",
 ]
 
 RU_SNI_MARKERS = (
     ".ru", ".рф", ".su", "vk.com", "yandex.", "mail.ru", "ozon.ru", "wildberries.ru",
     "sberbank.ru", "tbank.ru", "gosuslugi.ru", "avito.ru", "kinopoisk.ru", "dzen.ru",
     "rutube.ru", "ok.ru", "2gis.ru", "kp.ru", "rbc.ru", "ria.ru", "gazprom",
-    "mts.ru", "megafon.ru", "beeline.ru"
+    "mts.ru", "megafon.ru", "beeline.ru",
 )
 
-SUPPORTED_SCHEMES = ("vless://", "vmess://", "trojan://", "ss://")
+SUPPORTED_SCHEMES = ("vless://", "vmess://", "trojan://", "ss://", "hysteria2://", "hy2://", "tuic://")
+UDP_SCHEMES = ("hysteria2://", "hy2://", "tuic://")
 LINK_REGEX = re.compile(
-    r"(?:vless|vmess|trojan|ss)://[^\s<>\"']+",
+    r"(?:vless|vmess|trojan|ss|hysteria2|hy2|tuic)://[^\s<>\"']+",
     re.IGNORECASE,
 )
+
 VALID_SS_METHODS = {
     "aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305", "xchacha20-ietf-poly1305",
     "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305",
-    "aes-128-cfb", "aes-256-cfb", "rc4-md5", "chacha20-ietf", "none", "plain",
+    "none",
 }
+VALID_VMESS_SCY = {"auto", "none", "zero", "aes-128-gcm", "chacha20-poly1305"}
 GEO_CACHE = {}
 
 UNVERIFIED_SSL = ssl.create_default_context()
@@ -75,6 +78,7 @@ def decode_b64_safe(text: str) -> str:
 def fetch_url(url: str) -> str:
     """Загружает подписку с запасным User-Agent на случай блокировки."""
     user_agents = (
+        "sing-box/1.10.0",
         "v2rayNG/1.8.5",
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
     )
@@ -109,92 +113,115 @@ def extract_links(text: str) -> list[str]:
     return links
 
 
-def build_stream_settings(
-    network: str,
+def build_sb_tls(
     security: str,
     host: str,
     sni: str,
-    host_hdr: str,
-    path: str,
-    service_name: str,
     fp: str,
     pbk: str,
     sid: str,
-    spx: str,
     alpn: str,
-) -> dict | None:
-    """Собирает секцию streamSettings для Xray."""
-    net = (network or "tcp").lower()
-    if net == "raw":
-        net = "tcp"
-    elif net == "splithttp":
-        net = "xhttp"
-    elif net == "h2":
-        net = "http"
-
-    if net not in ("tcp", "ws", "grpc", "httpupgrade", "xhttp", "http"):
-        return None
-
-    stream: dict = {"network": net}
-
-    if net == "ws":
-        ws_cfg: dict = {"path": path or "/"}
-        if host_hdr:
-            ws_cfg["headers"] = {"Host": host_hdr}
-        stream["wsSettings"] = ws_cfg
-    elif net == "grpc":
-        stream["grpcSettings"] = {"serviceName": service_name or path.lstrip("/")}
-    elif net == "httpupgrade":
-        hu_cfg: dict = {"path": path or "/"}
-        if host_hdr:
-            hu_cfg["host"] = host_hdr
-        stream["httpupgradeSettings"] = hu_cfg
-    elif net == "xhttp":
-        xh_cfg: dict = {"path": path or "/"}
-        if host_hdr:
-            xh_cfg["host"] = host_hdr
-        stream["xhttpSettings"] = xh_cfg
-    elif net == "http":
-        http_cfg: dict = {"path": path or "/"}
-        if host_hdr:
-            http_cfg["host"] = [host_hdr]
-        stream["httpSettings"] = http_cfg
-
+) -> tuple[bool, dict | None]:
+    """Собирает секцию tls для sing-box. Возвращает (valid, tls_dict)."""
     sec = (security or "none").lower()
+    if sec in ("none", ""):
+        return True, None
+
     if sec == "reality":
         if not pbk:
-            return None
-        stream["security"] = "reality"
-        stream["realitySettings"] = {
-            "serverName": sni or host,
-            "fingerprint": fp or "chrome",
-            "publicKey": pbk,
-            "shortId": sid or "",
-            "spiderX": spx or "/",
-        }
-    elif sec == "tls":
-        stream["security"] = "tls"
+            return False, None
         tls_cfg: dict = {
-            "serverName": sni or host,
-            "allowInsecure": True,
-            "fingerprint": fp or "chrome",
+            "enabled": True,
+            "server_name": sni or host,
+            "utls": {
+                "enabled": True,
+                "fingerprint": fp or "chrome",
+            },
+            "reality": {
+                "enabled": True,
+                "public_key": pbk,
+                "short_id": sid or "",
+            },
         }
-        if alpn:
-            tls_cfg["alpn"] = [a.strip() for a in alpn.split(",") if a.strip()]
-        stream["tlsSettings"] = tls_cfg
-    else:
-        stream["security"] = "none"
+        return True, tls_cfg
 
-    return stream
+    if sec == "tls":
+        tls_cfg = {
+            "enabled": True,
+            "server_name": sni or host,
+            "insecure": True,
+        }
+        if fp:
+            tls_cfg["utls"] = {"enabled": True, "fingerprint": fp}
+        if alpn:
+            alpn_list = [a.strip() for a in alpn.split(",") if a.strip()]
+            if alpn_list:
+                tls_cfg["alpn"] = alpn_list
+        return True, tls_cfg
+
+    return False, None
+
+
+def build_sb_transport(
+    network: str,
+    host_hdr: str,
+    path: str,
+    service_name: str,
+) -> tuple[bool, dict | None]:
+    """Собирает секцию transport для sing-box. Возвращает (valid, transport_dict)."""
+    net = (network or "tcp").lower()
+    if net in ("tcp", "raw", "none", ""):
+        return True, None
+
+    if net == "ws":
+        tr: dict = {"type": "ws", "path": path or "/"}
+        if host_hdr:
+            tr["headers"] = {"Host": host_hdr}
+        return True, tr
+
+    if net == "grpc":
+        return True, {"type": "grpc", "service_name": service_name or path.lstrip("/")}
+
+    if net == "httpupgrade":
+        tr = {"type": "httpupgrade", "path": path or "/"}
+        if host_hdr:
+            tr["host"] = host_hdr
+        return True, tr
+
+    if net in ("http", "h2"):
+        tr = {"type": "http", "path": path or "/"}
+        if host_hdr:
+            tr["host"] = [host_hdr]
+        return True, tr
+
+    # xhttp/splithttp не поддерживается в sing-box
+    return False, None
+
+
+def parse_host_port(hostport: str) -> tuple[str, int] | None:
+    if hostport.startswith("["):
+        if "]:" not in hostport:
+            return None
+        host, port_str = hostport[1:].split("]:", 1)
+    elif ":" in hostport:
+        host, port_str = hostport.rsplit(":", 1)
+    else:
+        return None
+    port_str = port_str.split("/", 1)[0].split(",", 1)[0]
+    port = int(port_str)
+    if not host or port <= 0 or port > 65535:
+        return None
+    return host, port
 
 
 def parse_node(link: str) -> dict | None:
-    """Парсит ссылку и сразу формирует готовый Xray outbound."""
+    """Парсит ссылку и формирует готовый outbound для sing-box."""
     link = link.strip()
     if not link.startswith(SUPPORTED_SCHEMES):
         return None
 
     try:
+        # 1. VMess
         if link.startswith("vmess://"):
             b64_part = link[8:].split("#", 1)[0].strip()
             data = json.loads(decode_b64_safe(b64_part))
@@ -210,40 +237,45 @@ def parse_node(link: str) -> dict | None:
             net = str(data.get("net") or "tcp").strip().lower()
             tls_val = str(data.get("tls") or "").strip().lower()
             security = "tls" if tls_val in ("tls", "1", "true") else "none"
-            fp = str(data.get("fp") or "chrome").strip()
+            fp = str(data.get("fp") or "").strip()
             alpn = str(data.get("alpn") or "").strip()
             aid = int(data.get("aid") or 0)
-            scy = str(data.get("scy") or "auto").strip()
+            scy = str(data.get("scy") or "auto").strip().lower()
+            if scy not in VALID_VMESS_SCY:
+                scy = "auto"
             remark = str(data.get("ps") or "")
 
-            stream = build_stream_settings(
-                net, security, host, sni, host_hdr, path, path, fp, "", "", "", alpn
-            )
-            if not stream:
+            ok_tls, tls_cfg = build_sb_tls(security, host, sni, fp, "", "", alpn)
+            ok_tr, tr_cfg = build_sb_transport(net, host_hdr, path, path)
+            if not ok_tls or not ok_tr:
                 return None
 
-            outbound = {
-                "protocol": "vmess",
-                "settings": {
-                    "vnext": [{
-                        "address": host,
-                        "port": port,
-                        "users": [{"id": uid, "alterId": aid, "security": scy}],
-                    }]
-                },
-                "streamSettings": stream,
+            outbound: dict = {
+                "type": "vmess",
+                "server": host,
+                "server_port": port,
+                "uuid": uid,
+                "security": scy,
+                "alter_id": aid,
             }
+            if tls_cfg:
+                outbound["tls"] = tls_cfg
+            if tr_cfg:
+                outbound["transport"] = tr_cfg
+
             return {
                 "link": link,
                 "host": host,
                 "port": port,
                 "sni": sni,
                 "remark": remark,
+                "is_udp": False,
                 "dedup_key": f"vmess:{host}:{port}:{uid}:{sni}:{path}",
                 "vmess": data,
                 "outbound": outbound,
             }
 
+        # 2. Shadowsocks
         if link.startswith("ss://"):
             body_and_frag = link[5:].split("#", 1)
             body = body_and_frag[0].split("?", 1)[0].strip()
@@ -267,27 +299,17 @@ def parse_node(link: str) -> dict | None:
             if method not in VALID_SS_METHODS:
                 return None
 
-            if hostport.startswith("["):
-                host, port_str = hostport[1:].split("]:", 1)
-            elif ":" in hostport:
-                host, port_str = hostport.rsplit(":", 1)
-            else:
+            hp = parse_host_port(hostport)
+            if not hp:
                 return None
-
-            port = int(port_str.split("/", 1)[0])
-            if not host or port <= 0 or port > 65535:
-                return None
+            host, port = hp
 
             outbound = {
-                "protocol": "shadowsocks",
-                "settings": {
-                    "servers": [{
-                        "address": host,
-                        "port": port,
-                        "method": method,
-                        "password": password,
-                    }]
-                },
+                "type": "shadowsocks",
+                "server": host,
+                "server_port": port,
+                "method": method,
+                "password": password,
             }
             return {
                 "link": link,
@@ -295,32 +317,117 @@ def parse_node(link: str) -> dict | None:
                 "port": port,
                 "sni": "",
                 "remark": remark,
+                "is_udp": False,
                 "dedup_key": f"ss:{host}:{port}:{method}:{password}",
                 "vmess": None,
                 "outbound": outbound,
             }
 
-        # VLESS и Trojan
+        # 3. Hysteria2 (UDP)
+        if link.startswith(("hysteria2://", "hy2://")):
+            parsed = urllib.parse.urlsplit(link)
+            remark = urllib.parse.unquote(parsed.fragment or "")
+            if "@" not in parsed.netloc:
+                return None
+            password_raw, hostport = parsed.netloc.rsplit("@", 1)
+            password = urllib.parse.unquote(password_raw).strip()
+            hp = parse_host_port(hostport)
+            if not hp or not password:
+                return None
+            host, port = hp
+
+            qs = urllib.parse.parse_qs(parsed.query)
+            sni = (qs.get("sni", [""])[0] or qs.get("peer", [""])[0] or "").strip().lower()
+            obfs_type = qs.get("obfs", [""])[0].strip().lower()
+            obfs_pw = urllib.parse.unquote(qs.get("obfs-password", [""])[0]).strip()
+
+            outbound = {
+                "type": "hysteria2",
+                "server": host,
+                "server_port": port,
+                "password": password,
+                "tls": {
+                    "enabled": True,
+                    "server_name": sni or host,
+                    "insecure": True,
+                },
+            }
+            if obfs_type == "salamander" and obfs_pw:
+                outbound["obfs"] = {"type": "salamander", "password": obfs_pw}
+
+            return {
+                "link": link,
+                "host": host,
+                "port": port,
+                "sni": sni,
+                "remark": remark,
+                "is_udp": True,
+                "dedup_key": f"hy2:{host}:{port}:{password}:{sni}",
+                "vmess": None,
+                "outbound": outbound,
+            }
+
+        # 4. TUIC (UDP)
+        if link.startswith("tuic://"):
+            parsed = urllib.parse.urlsplit(link)
+            remark = urllib.parse.unquote(parsed.fragment or "")
+            if "@" not in parsed.netloc:
+                return None
+            userinfo_raw, hostport = parsed.netloc.rsplit("@", 1)
+            userinfo = urllib.parse.unquote(userinfo_raw)
+            if ":" not in userinfo:
+                return None
+            uid, password = userinfo.split(":", 1)
+            hp = parse_host_port(hostport)
+            if not hp or not uid:
+                return None
+            host, port = hp
+
+            qs = urllib.parse.parse_qs(parsed.query)
+            sni = (qs.get("sni", [""])[0] or "").strip().lower()
+            cc = qs.get("congestion_control", ["bbr"])[0].strip().lower()
+            if cc not in ("cubic", "new_reno", "bbr"):
+                cc = "bbr"
+            alpn_raw = urllib.parse.unquote(qs.get("alpn", ["h3"])[0]).strip()
+            alpn_list = [a.strip() for a in alpn_raw.split(",") if a.strip()] or ["h3"]
+
+            outbound = {
+                "type": "tuic",
+                "server": host,
+                "server_port": port,
+                "uuid": uid.strip(),
+                "password": password,
+                "congestion_control": cc,
+                "tls": {
+                    "enabled": True,
+                    "server_name": sni or host,
+                    "insecure": True,
+                    "alpn": alpn_list,
+                },
+            }
+            return {
+                "link": link,
+                "host": host,
+                "port": port,
+                "sni": sni,
+                "remark": remark,
+                "is_udp": True,
+                "dedup_key": f"tuic:{host}:{port}:{uid}:{sni}",
+                "vmess": None,
+                "outbound": outbound,
+            }
+
+        # 5. VLESS и Trojan
         parsed = urllib.parse.urlsplit(link)
         remark = urllib.parse.unquote(parsed.fragment or "")
-        netloc = parsed.netloc
-        if "@" not in netloc:
+        if "@" not in parsed.netloc:
             return None
-        userinfo, hostport = netloc.rsplit("@", 1)
+        userinfo, hostport = parsed.netloc.rsplit("@", 1)
         userinfo = urllib.parse.unquote(userinfo).strip()
-        if not userinfo:
+        hp = parse_host_port(hostport)
+        if not hp or not userinfo:
             return None
-
-        if hostport.startswith("["):
-            host, port_str = hostport[1:].split("]:", 1)
-        elif ":" in hostport:
-            host, port_str = hostport.rsplit(":", 1)
-        else:
-            return None
-
-        port = int(port_str)
-        if not host or port <= 0 or port > 65535:
-            return None
+        host, port = hp
 
         qs = urllib.parse.parse_qs(parsed.query)
         net = qs.get("type", ["tcp"])[0].strip().lower()
@@ -340,35 +447,35 @@ def parse_node(link: str) -> dict | None:
         fp = qs.get("fp", ["chrome"])[0].strip()
         pbk = qs.get("pbk", [""])[0].strip()
         sid = qs.get("sid", [""])[0].strip()
-        spx = urllib.parse.unquote(qs.get("spx", ["/"])[0]).strip()
         alpn = urllib.parse.unquote(qs.get("alpn", [""])[0]).strip()
 
-        stream = build_stream_settings(
-            net, security, host, sni, host_hdr, path, service_name, fp, pbk, sid, spx, alpn
-        )
-        if not stream:
+        ok_tls, tls_cfg = build_sb_tls(security, host, sni, fp, pbk, sid, alpn)
+        ok_tr, tr_cfg = build_sb_transport(net, host_hdr, path, service_name)
+        if not ok_tls or not ok_tr:
             return None
 
         if parsed.scheme == "vless":
-            flow = qs.get("flow", [""])[0].strip()
-            user_obj = {
-                "id": userinfo,
-                "encryption": qs.get("encryption", ["none"])[0].strip() or "none",
-            }
-            if flow and stream["network"] == "tcp" and stream["security"] in ("tls", "reality"):
-                user_obj["flow"] = flow
-
             outbound = {
-                "protocol": "vless",
-                "settings": {"vnext": [{"address": host, "port": port, "users": [user_obj]}]},
-                "streamSettings": stream,
+                "type": "vless",
+                "server": host,
+                "server_port": port,
+                "uuid": userinfo,
             }
+            flow = qs.get("flow", [""])[0].strip()
+            if flow.startswith("xtls-rprx-vision") and tr_cfg is None and tls_cfg is not None:
+                outbound["flow"] = "xtls-rprx-vision"
         else:
             outbound = {
-                "protocol": "trojan",
-                "settings": {"servers": [{"address": host, "port": port, "password": userinfo}]},
-                "streamSettings": stream,
+                "type": "trojan",
+                "server": host,
+                "server_port": port,
+                "password": userinfo,
             }
+
+        if tls_cfg:
+            outbound["tls"] = tls_cfg
+        if tr_cfg:
+            outbound["transport"] = tr_cfg
 
         dedup_key = f"{parsed.scheme}:{host}:{port}:{userinfo}:{sni}:{path}:{pbk}"
         return {
@@ -377,6 +484,7 @@ def parse_node(link: str) -> dict | None:
             "port": port,
             "sni": sni,
             "remark": remark,
+            "is_udp": False,
             "dedup_key": dedup_key,
             "vmess": None,
             "outbound": outbound,
@@ -429,10 +537,17 @@ def get_geo(host: str) -> tuple[str, str]:
     return "UN", "🌐"
 
 
-async def check_tcp(host: str, port: int, timeout: float = 2.5) -> bool:
-    """Быстрая предварительная TCP-проверка перед запуском Xray."""
+async def precheck_node(node: dict, timeout: float = 2.5) -> bool:
+    """Быстрая предварительная проверка: TCP для обычных и DNS для UDP-протоколов."""
+    loop = asyncio.get_running_loop()
+    if node["is_udp"]:
+        try:
+            await asyncio.wait_for(loop.getaddrinfo(node["host"], node["port"]), timeout=timeout)
+            return True
+        except Exception:
+            return False
     try:
-        conn = asyncio.open_connection(host, port)
+        conn = asyncio.open_connection(node["host"], node["port"])
         reader, writer = await asyncio.wait_for(conn, timeout=timeout)
         writer.close()
         try:
@@ -444,8 +559,8 @@ async def check_tcp(host: str, port: int, timeout: float = 2.5) -> bool:
         return False
 
 
-async def test_via_http_proxy(local_port: int, timeout: float = XRAY_TEST_TIMEOUT) -> int | None:
-    """Отправляет реальный HTTP-запрос через локальный порт Xray и замеряет задержку."""
+async def test_via_http_head(local_port: int, timeout: float = SINGBOX_TEST_TIMEOUT) -> int | None:
+    """Отправляет реальный HTTP HEAD запрос через локальный порт sing-box и замеряет пинг."""
     loop = asyncio.get_running_loop()
     start = loop.time()
     writer = None
@@ -455,7 +570,7 @@ async def test_via_http_proxy(local_port: int, timeout: float = XRAY_TEST_TIMEOU
             timeout=timeout,
         )
         request_bytes = (
-            f"GET {TEST_URL} HTTP/1.1\r\n"
+            f"HEAD {TEST_URL} HTTP/1.1\r\n"
             f"Host: {TEST_HOST}\r\n"
             "User-Agent: Mozilla/5.0\r\n"
             "Connection: close\r\n\r\n"
@@ -479,8 +594,8 @@ async def test_via_http_proxy(local_port: int, timeout: float = XRAY_TEST_TIMEOU
                 pass
 
 
-async def test_xray_batch(xray_bin: str, batch: list[dict], base_port: int = 21000) -> list[dict]:
-    """Запускает Xray на пачке узлов и проверяет реальное прохождение трафика."""
+async def test_singbox_batch(sb_bin: str, batch: list[dict], base_port: int = 22000) -> list[dict]:
+    """Запускает sing-box на пачке узлов и проверяет реальное прохождение трафика через HTTP HEAD."""
     if not batch:
         return []
 
@@ -492,25 +607,29 @@ async def test_xray_batch(xray_bin: str, batch: list[dict], base_port: int = 210
         in_tag = f"in_{idx}"
         out_tag = f"out_{idx}"
         inbounds.append({
+            "type": "http",
             "tag": in_tag,
             "listen": "127.0.0.1",
-            "port": base_port + idx,
-            "protocol": "http",
+            "listen_port": base_port + idx,
         })
         ob = dict(node["outbound"])
         ob["tag"] = out_tag
         outbounds.append(ob)
         rules.append({
-            "type": "field",
-            "inboundTag": [in_tag],
-            "outboundTag": out_tag,
+            "inbound": [in_tag],
+            "outbound": out_tag,
         })
 
+    outbounds.append({"type": "direct", "tag": "direct"})
+
     config = {
-        "log": {"loglevel": "none"},
+        "log": {"disabled": True},
         "inbounds": inbounds,
         "outbounds": outbounds,
-        "routing": {"rules": rules},
+        "route": {
+            "rules": rules,
+            "final": "direct",
+        },
     }
 
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tmp:
@@ -520,22 +639,22 @@ async def test_xray_batch(xray_bin: str, batch: list[dict], base_port: int = 210
     proc = None
     try:
         proc = await asyncio.create_subprocess_exec(
-            xray_bin, "run", "-c", cfg_path,
+            sb_bin, "run", "-c", cfg_path,
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
         await asyncio.sleep(0.6)
 
-        # Если один битый конфиг уронил всю пачку — делим пачку пополам и проверяем рекурсивно
+        # Если один битый конфиг уронил запуск пачки — делим пополам и проверяем рекурсивно
         if proc.returncode is not None:
             if len(batch) == 1:
                 return []
             mid = len(batch) // 2
-            left = await test_xray_batch(xray_bin, batch[:mid], base_port)
-            right = await test_xray_batch(xray_bin, batch[mid:], base_port)
+            left = await test_singbox_batch(sb_bin, batch[:mid], base_port)
+            right = await test_singbox_batch(sb_bin, batch[mid:], base_port)
             return left + right
 
-        tasks = [test_via_http_proxy(base_port + idx) for idx in range(len(batch))]
+        tasks = [test_via_http_head(base_port + idx) for idx in range(len(batch))]
         results = await asyncio.gather(*tasks)
 
         working = []
@@ -594,32 +713,32 @@ async def main():
     nodes = list(unique_nodes.values())
     print(f"Валидных уникальных конфигов: {len(nodes)} (отброшено невалидных: {skipped_invalid})")
 
-    # Этап 1: быстрая TCP-фильтрация мёртвых IP/портов
+    # Этап 1: быстрый отсев мёртвых IP/портов (TCP для обычных, DNS для UDP)
     sem = asyncio.Semaphore(120)
 
-    async def tcp_probe(node):
+    async def probe(node):
         async with sem:
-            return node if await check_tcp(node["host"], node["port"]) else None
+            return node if await precheck_node(node) else None
 
-    tcp_results = await asyncio.gather(*(tcp_probe(n) for n in nodes))
-    tcp_alive = [n for n in tcp_results if n is not None]
-    print(f"Прошли быстрый TCP-тест: {len(tcp_alive)} из {len(nodes)}")
+    pre_results = await asyncio.gather(*(probe(n) for n in nodes))
+    pre_alive = [n for n in pre_results if n is not None]
+    print(f"Прошли предварительную проверку: {len(pre_alive)} из {len(nodes)}")
 
-    # Этап 2: реальная проверка туннеля через Xray-core (URL-test generate_204)
-    xray_bin = shutil.which("xray") or ("./xray" if os.path.isfile("./xray") else None)
-    if xray_bin:
-        print(f"Запуск реальной проверки трафика через Xray ({xray_bin})...")
+    # Этап 2: реальная HTTP HEAD проверка через sing-box
+    sb_bin = shutil.which("sing-box") or ("./sing-box" if os.path.isfile("./sing-box") else None)
+    if sb_bin:
+        print(f"Запуск реальной HTTP HEAD проверки через sing-box ({sb_bin})...")
         alive = []
-        for i in range(0, len(tcp_alive), XRAY_BATCH_SIZE):
-            batch = tcp_alive[i : i + XRAY_BATCH_SIZE]
-            batch_ok = await test_xray_batch(xray_bin, batch)
+        for i in range(0, len(pre_alive), SINGBOX_BATCH_SIZE):
+            batch = pre_alive[i : i + SINGBOX_BATCH_SIZE]
+            batch_ok = await test_singbox_batch(sb_bin, batch)
             alive.extend(batch_ok)
-            print(f" -> Пачка {i // XRAY_BATCH_SIZE + 1}: рабочих {len(batch_ok)} из {len(batch)}")
+            print(f" -> Пачка {i // SINGBOX_BATCH_SIZE + 1}: рабочих {len(batch_ok)} из {len(batch)}")
     else:
-        print("[WARN] Xray не найден! Сохраняем результаты только по TCP-тесту.")
-        for n in tcp_alive:
+        print("[WARN] sing-box не найден! Сохраняем результаты только после предварительной проверки.")
+        for n in pre_alive:
             n["ping"] = 0
-        alive = tcp_alive
+        alive = pre_alive
 
     alive.sort(key=lambda x: x["ping"])
     print(f"Итого реально рабочих серверов: {len(alive)}")
@@ -633,6 +752,8 @@ async def main():
         cc, flag = get_geo(n["host"])
         tag = "[WL]" if n["wl"] else "[BL]"
         proto = n["link"].split("://")[0].upper()
+        if proto == "HYSTERIA2":
+            proto = "HY2"
         new_name = f"{flag} {cc} | Free_TG {tag} | {proto} ({n['ping']}ms)"
         final_link = rebuild_link(n["link"], new_name, n["vmess"])
 
