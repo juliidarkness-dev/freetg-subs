@@ -20,6 +20,14 @@ SINGBOX_BATCH_SIZE = 25
 SINGBOX_TEST_TIMEOUT = 7.5
 PRECHECK_TIMEOUT = 4.0
 
+# Информационная строка, которая будет отображаться первой в списке серверов
+BANNER_TEXT = "📢 канал @url_free_tg"
+
+# Названия подписок, которые автоматически подтянутся в прокси-клиент
+PROFILE_TITLE_ALL = "URL://FREE_TG(ALL)"
+PROFILE_TITLE_WL = "URL://FREE_TG(WL)"
+PROFILE_TITLE_BL = "URL://FREE_TG(BL)"
+
 SOURCES = [
     "https://raw.githubusercontent.com/andrewvpnfree/dsnowa/refs/heads/main/extracted_keys.txt",
     "https://bobrrvpn.neocities.org/whitelist.txt",
@@ -673,6 +681,24 @@ def rebuild_link(link: str, new_remark: str, vmess_data: dict | None) -> str:
     return f"{base}#{encoded_remark}"
 
 
+def build_banner_link(text: str) -> str:
+    """Создаёт информационную строку-заглушку для отображения сверху списка серверов."""
+    encoded = urllib.parse.quote(text, safe="")
+    return f"vless://00000000-0000-0000-0000-000000000000@127.0.0.1:80?encryption=none&security=none&type=tcp#{encoded}"
+
+
+def build_subscription_content(title: str, links: list[str]) -> str:
+    """Добавляет мета-заголовки профиля (название и автообновление) перед списком серверов."""
+    title_b64 = base64.b64encode(title.encode("utf-8")).decode("utf-8")
+    headers = [
+        f"#profile-title: base64:{title_b64}",
+        "#profile-update-interval: 1",
+        "#support-url: https://t.me/url_free_tg",
+        "#profile-web-page-url: https://t.me/url_free_tg",
+    ]
+    return "\n".join(headers + links)
+
+
 async def main():
     print("Загрузка источников...")
     raw_items = []
@@ -736,7 +762,11 @@ async def main():
     with ThreadPoolExecutor(max_workers=10) as pool:
         list(pool.map(get_geo, unique_hosts))
 
-    wl_links, bl_links, all_links = [], [], []
+    banner_link = build_banner_link(BANNER_TEXT)
+    wl_links = [banner_link]
+    bl_links = [banner_link]
+    all_links = [banner_link]
+
     for n in alive:
         cc, flag = get_geo(n["host"])
         tag = "[WL]" if n["wl"] else "[BL]"
@@ -752,21 +782,28 @@ async def main():
         else:
             bl_links.append(final_link)
 
+    all_text = build_subscription_content(PROFILE_TITLE_ALL, all_links)
+    wl_text = build_subscription_content(PROFILE_TITLE_WL, wl_links)
+    bl_text = build_subscription_content(PROFILE_TITLE_BL, bl_links)
+
     os.makedirs("subs", exist_ok=True)
     outputs = {
-        "subs/all.txt": "\n".join(all_links),
-        "subs/wl.txt": "\n".join(wl_links),
-        "subs/bl.txt": "\n".join(bl_links),
-        "subs/all_b64.txt": base64.b64encode("\n".join(all_links).encode("utf-8")).decode("utf-8"),
-        "subs/wl_b64.txt": base64.b64encode("\n".join(wl_links).encode("utf-8")).decode("utf-8"),
-        "subs/bl_b64.txt": base64.b64encode("\n".join(bl_links).encode("utf-8")).decode("utf-8"),
+        "subs/all.txt": all_text,
+        "subs/wl.txt": wl_text,
+        "subs/bl.txt": bl_text,
+        "subs/all_b64.txt": base64.b64encode(all_text.encode("utf-8")).decode("utf-8"),
+        "subs/wl_b64.txt": base64.b64encode(wl_text.encode("utf-8")).decode("utf-8"),
+        "subs/bl_b64.txt": base64.b64encode(bl_text.encode("utf-8")).decode("utf-8"),
     }
 
     for path, data in outputs.items():
         with open(path, "w", encoding="utf-8") as f:
             f.write(data)
 
-    print(f"Готово! Всего: {len(all_links)} | [WL]: {len(wl_links)} | [BL]: {len(bl_links)}")
+    print(
+        f"Готово! Всего: {len(all_links) - 1} | "
+        f"[WL]: {len(wl_links) - 1} | [BL]: {len(bl_links) - 1}"
+    )
 
 
 if __name__ == "__main__":
